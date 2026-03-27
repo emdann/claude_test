@@ -218,7 +218,10 @@ def plot_manhattan(df, chr_centers, out_path="manhattan_plot.png"):
 
     plt.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    svg_path = out_path.replace(".png", ".svg")
+    fig.savefig(svg_path, bbox_inches="tight", format="svg")
     print(f"Saved: {out_path}")
+    print(f"Saved: {svg_path}")
 
 
 # ---------------------------------------------------------------------------
