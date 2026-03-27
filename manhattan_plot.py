@@ -2,10 +2,11 @@
 Simulate realistic GWAS summary statistics and plot a Manhattan plot.
 
 Simulates:
-- ~2.5M SNPs across chromosomes 1-22
-- Background p-values from a chi-squared distribution (lambda_gc ~1.05)
-- Several genomic loci with true associations (varying effect sizes)
-- LD structure: sentinel SNP + correlated nearby variants forming peaks
+- ~3M SNPs across chromosomes 1-22
+- Background p-values from exponential distribution (realistic null)
+- 17 genomic loci with true associations of varying effect sizes
+- LD structure: SNPs colored by r² with nearest sentinel (LocusZoom-style)
+  so the gradual decay of association signal around each peak is visible
 """
 
 import numpy as np
@@ -15,11 +16,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 
-# Reproducibility
 RNG = np.random.default_rng(42)
 
 # ---------------------------------------------------------------------------
-# 1. Human chromosome lengths (GRCh38, approximate, in Mb)
+# 1. Chromosome lengths (GRCh38, Mb)
 # ---------------------------------------------------------------------------
 CHR_LENGTHS_MB = {
     1: 249, 2: 242, 3: 198, 4: 190, 5: 182, 6: 171, 7: 159, 8: 145,
@@ -27,40 +27,44 @@ CHR_LENGTHS_MB = {
     16: 90,  17: 83,  18: 80,  19: 59,  20: 64,  21: 47,  22: 51,
 }
 
-# Approximate SNP density (SNPs per Mb) — varies by chromosome
-SNP_DENSITY = 1_100  # ~1100 SNPs/Mb → ~2.5M total
-
+SNP_DENSITY = 1_100  # SNPs per Mb
 
 # ---------------------------------------------------------------------------
-# 2. Define true association loci  (chr, pos_Mb, -log10(p) of sentinel)
+# 2. True association loci
+#    (chrom, center_Mb, sentinel_-log10p, ld_decay_kb)
 # ---------------------------------------------------------------------------
 TRUE_LOCI = [
-    # (chrom, center_Mb, sentinel_log10p, n_correlated_snps, ld_decay_kb)
-    (1,   50,  25, 30, 200),   # very strong hit
-    (2,  120,  12, 20, 150),
-    (3,   80,   9, 15, 100),
-    (4,  100,   8, 12, 120),
-    (5,   60,  14, 25, 180),
-    (6,   30,  10, 18, 130),
-    (7,  110,   7.5, 10, 80),
-    (8,   70,  11, 20, 160),
-    (9,   40,   8,  8, 90),
-    (10,  90,  13, 22, 170),
-    (11,  55,   9,  14, 110),
-    (12, 100,   7.8, 9, 85),
-    (14,  60,   8.5, 11, 95),
-    (16,  50,  10.5, 16, 140),
-    (18,  30,   7.2,  7, 75),
-    (20,  40,  16, 28, 190),
-    (22,  25,   9.5, 13, 105),
+    (1,   50,  25, 250),
+    (2,  120,  12, 180),
+    (3,   80,   9, 130),
+    (4,  100,   8, 140),
+    (5,   60,  14, 200),
+    (6,   30,  10, 160),
+    (7,  110,   7.5, 100),
+    (8,   70,  11, 190),
+    (9,   40,   8, 110),
+    (10,  90,  13, 210),
+    (11,  55,   9, 140),
+    (12, 100,   7.8, 105),
+    (14,  60,   8.5, 120),
+    (16,  50,  10.5, 170),
+    (18,  30,   7.2, 90),
+    (20,  40,  16, 220),
+    (22,  25,   9.5, 130),
 ]
 
 GENOME_WIDE_THRESHOLD = 7.301   # -log10(5e-8)
 SUGGESTIVE_THRESHOLD  = 5.0     # -log10(1e-5)
 
+# LocusZoom-style r² color bins
+LD_BINS   = [0.8, 0.6, 0.4, 0.2, 0.0]
+LD_COLORS = ["#E31A1C", "#FF7F00", "#33A02C", "#1F78B4", "#A6CEE3"]
+LD_LABELS = ["r² ≥ 0.8", "0.6 ≤ r² < 0.8", "0.4 ≤ r² < 0.6",
+             "0.2 ≤ r² < 0.4", "r² < 0.2 (locus)"]
+
 
 # ---------------------------------------------------------------------------
-# 3. Simulate GWAS summary statistics
+# 3. Simulate GWAS
 # ---------------------------------------------------------------------------
 def simulate_gwas():
     records = []
@@ -68,54 +72,62 @@ def simulate_gwas():
         n_snps = int(length_mb * SNP_DENSITY)
         positions = np.sort(RNG.uniform(0, length_mb * 1e6, n_snps).astype(int))
 
-        # Null p-values: inflate slightly (genomic inflation λ ≈ 1.05)
-        chi2 = RNG.chisquare(df=1, size=n_snps) * 1.05
-        log10p = -np.log10(np.clip(
-            1 - (1 / (1 + np.exp(-0.5 * (chi2 - 1)))),   # approx chi2 CDF
-            1e-300, 1.0
-        ))
-        # Simpler: sample from exponential to mimic -log10(U(0,1))
-        log10p = RNG.exponential(scale=0.4343, size=n_snps)   # median ~0.3
+        # Null: -log10(U[0,1]) ~ Exponential(1/ln10) ≈ Exp(0.4343)
+        log10p = RNG.exponential(scale=0.4343, size=n_snps)
+        # r² with nearest sentinel (0 = null SNP)
+        r2 = np.zeros(n_snps, dtype=np.float32)
 
-        # Inject true association peaks
-        for (lc, center_mb, sentinel_lp, n_corr, ld_kb) in TRUE_LOCI:
+        for (lc, center_mb, sentinel_lp, ld_kb) in TRUE_LOCI:
             if lc != chrom:
                 continue
             center_bp = center_mb * 1e6
-            ld_bp = ld_kb * 1e3
-            dists = np.abs(positions - center_bp)
-            within = dists < ld_bp * 3
+            ld_bp     = ld_kb * 1e3
 
-            if within.sum() == 0:
+            dists  = np.abs(positions - center_bp)
+            # Include SNPs within 4× the LD decay distance
+            window = dists < ld_bp * 4
+            if not window.any():
                 continue
 
-            # Sentinel: pick closest SNP
-            sentinel_idx = np.argmin(dists)
-            log10p[sentinel_idx] = sentinel_lp
+            # r² modelled as squared exponential decay + small block noise
+            raw_r2 = np.exp(-2.0 * dists[window] / ld_bp)
+            # Add LD block jitter: real LD is not perfectly monotone
+            jitter = RNG.uniform(0.0, 0.15, size=raw_r2.shape)
+            snp_r2 = np.clip(raw_r2 + jitter * (1 - raw_r2), 0, 1)
 
-            # Correlated neighbours: exponential decay of association
-            neighbour_idx = np.where(within)[0]
-            corr = np.exp(-dists[neighbour_idx] / ld_bp)
-            assoc_lp = sentinel_lp * corr * RNG.uniform(0.5, 0.95,
-                                                         size=len(neighbour_idx))
-            log10p[neighbour_idx] = np.maximum(log10p[neighbour_idx], assoc_lp)
+            # Sentinel gets r²=1
+            local_sentinel = np.argmin(dists[window])
+            snp_r2[local_sentinel] = 1.0
+
+            # Association signal: deterministic component from r²
+            # + small scatter so it looks like real imputed/LD-tagged data
+            noise = RNG.uniform(0.85, 1.0, size=snp_r2.shape)
+            assoc_lp = sentinel_lp * snp_r2 * noise
+
+            # Only overwrite if stronger than existing signal
+            idx = np.where(window)[0]
+            stronger = assoc_lp > log10p[idx]
+            log10p[idx[stronger]] = assoc_lp[stronger]
+
+            # Keep the highest r² assignment per SNP across loci
+            r2[idx] = np.maximum(r2[idx], snp_r2)
 
         records.append(pd.DataFrame({
-            "CHR": chrom,
-            "BP": positions,
+            "CHR":    chrom,
+            "BP":     positions,
             "LOG10P": log10p,
+            "R2":     r2,
         }))
 
-    df = pd.concat(records, ignore_index=True)
-    return df
+    return pd.concat(records, ignore_index=True)
 
 
 # ---------------------------------------------------------------------------
-# 4. Compute cumulative x-axis positions
+# 4. Cumulative plot positions
 # ---------------------------------------------------------------------------
 def add_plot_positions(df):
     df = df.sort_values(["CHR", "BP"]).reset_index(drop=True)
-    gap = 5_000_000  # 5 Mb gap between chromosomes
+    gap = 5_000_000
 
     cumpos = 0
     chr_centers = {}
@@ -125,9 +137,9 @@ def add_plot_positions(df):
         mask = df["CHR"] == chrom
         if not mask.any():
             continue
-        bp = df.loc[mask, "BP"].values
+        bp  = df.loc[mask, "BP"].values
         pos = bp + cumpos
-        plot_pos[mask] = pos
+        plot_pos[mask]    = pos
         chr_centers[chrom] = pos.mean()
         cumpos = pos.max() + gap
 
@@ -141,56 +153,72 @@ def add_plot_positions(df):
 def plot_manhattan(df, chr_centers, out_path="manhattan_plot.png"):
     fig, ax = plt.subplots(figsize=(18, 6))
 
-    palette = ["#2166AC", "#4DAC26"]  # alternating blue / green
-    colors = [palette[i % 2] for i in range(1, 23)]
-    color_map = {chrom: colors[chrom - 1] for chrom in range(1, 23)}
+    # --- background (null) SNPs: alternating grey palette ---
+    palette  = ["#AAAAAA", "#CCCCCC"]
+    null_snps = df[df["R2"] == 0]
+    for i, chrom in enumerate(range(1, 23)):
+        sub = null_snps[null_snps["CHR"] == chrom]
+        ax.scatter(sub["PLOT_POS"], sub["LOG10P"],
+                   c=palette[i % 2], s=1.2, alpha=0.5,
+                   linewidths=0, rasterized=True, zorder=1)
 
-    # Plot chromosome by chromosome for coloring
-    for chrom in range(1, 23):
-        sub = df[df["CHR"] == chrom]
-        ax.scatter(
-            sub["PLOT_POS"], sub["LOG10P"],
-            c=color_map[chrom], s=2, alpha=0.6, linewidths=0, rasterized=True
-        )
+    # --- locus SNPs: colored by r², drawn low-r² first so red sits on top ---
+    locus_snps = df[df["R2"] > 0].copy()
+    for lo, hi, color, label in zip(
+            LD_BINS[1:] + [0.0],
+            LD_BINS,
+            LD_COLORS[::-1],
+            LD_LABELS[::-1]):
+        sub = locus_snps[(locus_snps["R2"] >= lo) & (locus_snps["R2"] < hi)]
+        if sub.empty:
+            continue
+        ax.scatter(sub["PLOT_POS"], sub["LOG10P"],
+                   c=color, s=6, alpha=0.85,
+                   linewidths=0, rasterized=True, zorder=2)
 
-    # Highlight genome-wide significant SNPs
-    sig = df[df["LOG10P"] >= GENOME_WIDE_THRESHOLD]
-    ax.scatter(
-        sig["PLOT_POS"], sig["LOG10P"],
-        c="#D6604D", s=10, alpha=0.9, linewidths=0, zorder=3, rasterized=True
-    )
+    # Re-draw high-r² on top with larger dots
+    for lo, hi, color in zip(LD_BINS[1:], LD_BINS, LD_COLORS):
+        sub = locus_snps[(locus_snps["R2"] >= lo) & (locus_snps["R2"] < hi)]
+        if sub.empty:
+            continue
+        size = {0.8: 14, 0.6: 10, 0.4: 8, 0.2: 6}.get(lo, 6)
+        ax.scatter(sub["PLOT_POS"], sub["LOG10P"],
+                   c=color, s=size, alpha=0.9,
+                   linewidths=0, rasterized=True, zorder=3)
 
-    # Threshold lines
-    ax.axhline(GENOME_WIDE_THRESHOLD, color="#D6604D", linestyle="--",
-               linewidth=0.9, label=f"Genome-wide significance (p=5×10⁻⁸)")
-    ax.axhline(SUGGESTIVE_THRESHOLD, color="#F4A582", linestyle=":",
-               linewidth=0.8, label=f"Suggestive threshold (p=1×10⁻⁵)")
+    # --- threshold lines ---
+    ax.axhline(GENOME_WIDE_THRESHOLD, color="darkred", linestyle="--",
+               linewidth=0.9, zorder=4)
+    ax.axhline(SUGGESTIVE_THRESHOLD,  color="steelblue", linestyle=":",
+               linewidth=0.8, zorder=4)
 
-    # X-axis: chromosome labels
+    # --- axes ---
     ax.set_xticks(list(chr_centers.values()))
     ax.set_xticklabels(list(chr_centers.keys()), fontsize=8)
     ax.set_xlim(df["PLOT_POS"].min() - 1e7, df["PLOT_POS"].max() + 1e7)
-
-    # Y-axis
-    y_max = df["LOG10P"].max() * 1.08
-    ax.set_ylim(0, y_max)
+    ax.set_ylim(0, df["LOG10P"].max() * 1.08)
     ax.set_ylabel(r"$-\log_{10}(p)$", fontsize=13)
     ax.set_xlabel("Chromosome", fontsize=13)
     ax.set_title("GWAS Manhattan Plot (simulated)", fontsize=15, fontweight="bold")
-
-    # Legend
-    sig_patch = mpatches.Patch(color="#D6604D", label=f"{len(sig):,} genome-wide significant SNPs")
-    handles, labels = ax.get_legend_handles_labels()
-    ax.legend(handles=handles + [sig_patch], fontsize=9, loc="upper right",
-              framealpha=0.8)
-
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
+
+    # --- legend ---
+    ld_handles = [
+        mpatches.Patch(color=c, label=l)
+        for c, l in zip(LD_COLORS, LD_LABELS)
+    ]
+    threshold_handles = [
+        mpatches.Patch(color="darkred",   label="Genome-wide (p=5×10⁻⁸)", linestyle="--"),
+        mpatches.Patch(color="steelblue", label="Suggestive (p=1×10⁻⁵)",  linestyle=":"),
+    ]
+    ax.legend(handles=ld_handles + threshold_handles,
+              fontsize=8, loc="upper right", framealpha=0.85,
+              title="LD with sentinel", title_fontsize=8)
 
     plt.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     print(f"Saved: {out_path}")
-    return out_path
 
 
 # ---------------------------------------------------------------------------
